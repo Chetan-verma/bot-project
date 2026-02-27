@@ -1,282 +1,224 @@
-# 🤖 AI Chatbot — LangGraph + FastAPI + Streamlit
+# AI Chatbot
 
-A production-ready AI chatbot powered by **LangGraph**, **Groq LLM**, and **RAG** (Retrieval-Augmented Generation). Features a FastAPI backend, Streamlit frontend, hybrid memory management, and full CI/CD pipeline.
+An AI chatbot built with LangGraph, Groq, and FAISS. Has a FastAPI backend and Streamlit frontend.
 
----
+It can search a knowledge base (RAG) and do math. Conversations persist across restarts via SQLite, and it uses a hybrid memory strategy (sliding window + running summary) so the context doesn't blow up.
 
-## ✨ Features
+## What it does
 
-| Feature | Description |
-|---------|-------------|
-| 🧠 **LangGraph Orchestrator** | Multi-node graph with agent → tools → summarize flow |
-| 🔍 **RAG Search** | FAISS-based vector search over your documents |
-| 🧮 **Calculator Tool** | Safe math evaluation with trig, logs, and constants |
-| 💬 **Session Management** | Create, resume, and delete persistent chat sessions |
-| 📝 **Hybrid Memory** | Sliding window + running summary keeps context bounded |
-| 🔄 **Retry Logic** | Exponential backoff on LLM calls, tools, and API requests |
-| 📊 **Execution Traces** | See which nodes fired and tools used for each response |
-| 🐳 **Docker Ready** | Dockerfile + Docker Compose for one-command deployment |
-| 🚀 **CI/CD Pipeline** | GitHub Actions: lint → test → build → push |
+- **RAG search** — retrieves relevant chunks from your documents via FAISS
+- **Calculator** — safe math evaluation (trig, logs, constants, etc.)
+- **Session management** — create, resume, delete chat sessions
+- **Hybrid memory** — keeps last 6 messages + summarizes older ones
+- **Retry logic** — exponential backoff on LLM calls, tools, and API requests
+- **Execution traces** — see which nodes fired and tools used per response
+- **Docker + CI/CD** — Dockerfile, Compose, and GitHub Actions pipeline
 
----
+## Architecture
 
-## 🏗️ Architecture
+### System overview
 
 ```
-┌────────────────────┐         ┌─────────────────────────┐
-│   Streamlit UI     │  HTTP   │     FastAPI Backend      │
-│   (port 8501)      │────────▶│     (port 8000)          │
-│                    │         │                          │
-│  • Chat interface  │         │  POST /chat              │
-│  • Session sidebar │         │  POST /session/create    │
-│  • Execution trace │         │  GET  /session/{id}      │
-│  • Refresh/Delete  │         │  DELETE /session/{id}    │
-└────────────────────┘         │  GET  /sessions          │
-                               └──────────┬──────────────┘
-                                          │
-                               ┌──────────▼──────────────┐
-                               │   LangGraph Orchestrator │
-                               │                          │
-                               │  START → agent ──┬─▶ tools (loop)
-                               │                  ├─▶ summarize → END
-                               │                  └─▶ END
-                               └──────────┬──────────────┘
-                                          │
-                          ┌───────────────┼───────────────┐
-                          │               │               │
-                    ┌─────▼─────┐   ┌─────▼─────┐  ┌─────▼─────┐
-                    │  Groq LLM │   │ RAG/FAISS  │  │ Calculator│
-                    │  (Llama)  │   │ (search)   │  │ (math)    │
-                    └───────────┘   └───────────┘  └───────────┘
+┌─────────────────────┐            ┌─────────────────────────────────────┐
+│                     │            │                                     │
+│   Streamlit UI      │   HTTP     │         FastAPI Backend             │
+│   localhost:8501    │──────────> │         localhost:8000               │
+│                     │            │                                     │
+│  ┌───────────────┐  │            │  POST /chat ──────┐                 │
+│  │ Chat window   │  │            │  POST /session     │                 │
+│  │ Session list  │  │            │  GET  /sessions    │                 │
+│  │ Trace viewer  │  │            │  DELETE /session   │                 │
+│  └───────────────┘  │            │                    ▼                 │
+│                     │            │  ┌─────────────────────────────┐    │
+└─────────────────────┘            │  │   LangGraph Orchestrator    │    │
+                                   │  │                             │    │
+                                   │  │   state: messages + summary │    │
+                                   │  └──────────────┬──────────────┘    │
+                                   │                 │                   │
+                                   │    ┌────────────┼────────────┐      │
+                                   │    │            │            │      │
+                                   │    ▼            ▼            ▼      │
+                                   │ ┌──────┐  ┌─────────┐  ┌────────┐  │
+                                   │ │ Groq │  │  FAISS  │  │  Calc  │  │
+                                   │ │ LLM  │  │  RAG    │  │  Tool  │  │
+                                   │ └──────┘  └─────────┘  └────────┘  │
+                                   │                                     │
+                                   │  ┌──────────────────────────────┐   │
+                                   │  │  SQLite (chat_history.db)    │   │
+                                   │  │  sessions | checkpoints |    │   │
+                                   │  │  writes                     │   │
+                                   │  └──────────────────────────────┘   │
+                                   └─────────────────────────────────────┘
 ```
 
-### Hybrid Memory Strategy
+### Graph flow
 
 ```
-Messages 1-10:  Full messages kept → agent → END (no summary overhead)
-Messages 11+:   Threshold exceeded → agent → summarize → END
-                 • Evicts oldest messages into a running summary
-                 • Keeps last 6 messages in sliding window
-                 • LLM always sees: system prompt + summary + last 6 msgs
+                    ┌──────────────────────────────────────┐
+                    │                                      │
+                    ▼                                      │
+START ──> [ agent ] ──> has tool calls? ──yes──> [ tools ] ┘
+              │
+              ├── msgs > 10? ──yes──> [ summarize ] ──> END
+              │
+              └── otherwise ──> END
 ```
 
----
-
-## 📁 Project Structure
+### Hybrid memory strategy
 
 ```
-├── agent/
-│   └── orchestrator.py      # LangGraph chatbot orchestrator
-├── app.py                   # FastAPI REST API
-├── streamlit_app.py         # Streamlit frontend
-├── database/
-│   └── sql_lit.py           # SQLite checkpointer for sessions
-├── FAISS_RAG/
-│   ├── rag_pipeline.py      # Build FAISS index from documents
-│   └── vectorstore/         # Pre-built FAISS index
-├── Instructions/
-│   └── prompt.py            # System prompt template
-├── llm/
-│   └── groq.py              # Groq LLM wrapper
-├── state/
-│   └── state.py             # LangGraph state definition
+ Messages in state:
+ ┌────┬────┬────┬────┬────┬────┬────┬────┬────┬────┬────┬────┐
+ │ m1 │ m2 │ m3 │ m4 │ m5 │ m6 │ m7 │ m8 │ m9 │ m10│ m11│ m12│  12 msgs (> threshold of 10)
+ └────┴────┴────┴────┴────┴────┴────┴────┴────┴────┴────┴────┘
+   ▲                                        ▲
+   │         evicted → summarized           │     kept (window = 6)
+   └────────────────────────────────────────┘
+
+ After summarize node runs:
+ ┌──────────────────────┐  ┌────┬────┬────┬────┬────┬────┐
+ │ summary: "user asked │  │ m7 │ m8 │ m9 │ m10│ m11│ m12│
+ │ about X, bot replied │  └────┴────┴────┴────┴────┴────┘
+ │ with Y..."           │     sliding window (last 6)
+ └──────────────────────┘
+```
+
+When history is short (< 10 msgs), no summarization happens — no wasted LLM call.
+
+## Project structure
+
+```
+├── agent/orchestrator.py    # langgraph chatbot logic
+├── app.py                   # fastapi endpoints
+├── streamlit_app.py         # frontend
+├── database/sql_lit.py      # sqlite + session metadata
+├── llm/groq.py              # groq wrapper
 ├── tools/
-│   ├── calculator.py        # Math evaluator tool
-│   └── rag.py               # RAG retriever tool
-├── dataset/                 # Source documents for RAG
-├── tests/
-│   └── test_unit.py         # Unit tests (58 tests)
-├── Dockerfile               # Multi-stage Docker build
-├── docker-compose.yml       # Run API + Frontend together
-├── requirements.txt         # Python dependencies
-├── .github/workflows/
-│   └── ci-cd.yml            # GitHub Actions CI/CD pipeline
-└── .env                     # Environment variables (not committed)
+│   ├── calculator.py        # math eval
+│   └── rag.py               # faiss retriever
+├── state/state.py           # langgraph state schema
+├── Instructions/prompt.py   # system prompt
+├── FAISS_RAG/               # index + pipeline
+├── dataset/                 # source docs for RAG
+├── tests/test_unit.py       # unit tests
+├── Dockerfile
+├── docker-compose.yml
+├── requirements.txt
+└── .github/workflows/ci-cd.yml
 ```
 
----
-
-## 🚀 Quick Start
+## Getting started
 
 ### Prerequisites
 
 - Python 3.11+
-- [Groq API Key](https://console.groq.com/keys) (free tier available)
+- A Groq API key — get one free at [console.groq.com/keys](https://console.groq.com/keys)
 
-### 1. Clone & Install
+### Setup
 
 ```bash
 git clone https://github.com/Chetan-verma/bot-project.git
-cd ai-chatbot
+cd bot-project
 
-# Create virtual environment
 python -m venv venv
-venv\Scripts\activate        # Windows
-# source venv/bin/activate   # macOS/Linux
+venv\Scripts\activate        # windows
+# source venv/bin/activate   # mac/linux
 
-# Install dependencies
 pip install -r requirements.txt
 ```
 
-### 2. Configure
+Create a `.env` file:
 
-Create a `.env` file in the project root:
-
-```env
-GROQ_API_KEY=your_groq_api_key_here
+```
+GROQ_API_KEY=your_key_here
 ```
 
-### 3. Build FAISS Index (first time only)
+### Build the FAISS index (first time)
 
-Place your PDF/text documents in the `dataset/` folder, then:
+Put your PDFs/text files in `dataset/`, then:
 
 ```bash
 python FAISS_RAG/rag_pipeline.py
 ```
 
-### 4. Run
+### Run
 
 ```bash
-# Terminal 1: Start the API
+# terminal 1 — api
 python app.py
 
-# Terminal 2: Start the frontend
+# terminal 2 — frontend
 streamlit run streamlit_app.py
 ```
 
-Then open **http://localhost:8501** in your browser.
+Open http://localhost:8501
 
----
-
-## 🐳 Docker
-
-### Using Docker Compose (recommended)
+## Docker
 
 ```bash
-# Build and start both services
+# with compose (recommended)
 docker-compose up --build
 
-# Run in background
-docker-compose up -d --build
-```
-
-- **API**: http://localhost:8000
-- **Frontend**: http://localhost:8501
-
-### Using Docker directly
-
-```bash
-# Build
+# or standalone
 docker build -t ai-chatbot .
-
-# Run
-docker run -p 8000:8000 -p 8501:8501 \
-  -e GROQ_API_KEY=your_key_here \
-  ai-chatbot
+docker run -p 8000:8000 -p 8501:8501 -e GROQ_API_KEY=your_key ai-chatbot
 ```
 
----
+- API: http://localhost:8000
+- Frontend: http://localhost:8501
+- Swagger docs: http://localhost:8000/docs
 
-## 🧪 Testing
+## API endpoints
+
+| Method | Path | What it does |
+|--------|------|-------------|
+| GET | `/health` | Health check |
+| POST | `/session/create` | New session |
+| GET | `/session/{id}` | Session history |
+| DELETE | `/session/{id}` | Delete session |
+| GET | `/sessions` | List all sessions |
+| POST | `/chat` | Send message |
+
+### Example (PowerShell)
+
+```powershell
+Invoke-RestMethod -Uri "http://localhost:8000/chat" -Method POST -ContentType "application/json" -Body '{"session_id": "test", "message": "What is attention?"}'
+```
+
+Or just use the Swagger UI at http://localhost:8000/docs
+
+## Tests
 
 ```bash
-# Run all tests
 pytest tests/test_unit.py -v
-
-# Run a specific test class
-pytest tests/test_unit.py::TestCalculator -v
-
-# Run with coverage
-pytest tests/test_unit.py -v --tb=short
 ```
 
-### Test Coverage
+Covers calculator, RAG cleaning, database CRUD, retry logic, orchestrator routing, API endpoints, state schema, and prompt template.
 
-| Module | Tests | What's tested |
-|--------|-------|---------------|
-| Calculator | 14 | Arithmetic, trig, errors, edge cases |
-| RAG Cleaning | 12 | PDF artifact removal, email/URL stripping |
-| Database | 7 | Session CRUD, unique IDs, delete |
-| Retry Logic | 6 | Backoff timing, fail/succeed scenarios |
-| Orchestrator | 4 | Routing: tools / summarize / end |
-| FastAPI | 7 | All API endpoints |
-| State & Prompt | 7 | Schema validation, prompt formatting |
+## Config
 
----
+| What | Where | Default |
+|------|-------|---------|
+| Groq API key | `.env` | — |
+| Sliding window size | `orchestrator.py` | 6 |
+| Summarize threshold | `orchestrator.py` | 10 |
+| RAG chunks returned | `rag.py` | 5 |
+| LLM model | `groq.py` | llama-3.1-8b-instant |
 
-## 📡 API Reference
+## CI/CD
 
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| `GET` | `/health` | Health check |
-| `POST` | `/session/create` | Create a new chat session |
-| `GET` | `/session/{id}` | Get session history |
-| `DELETE` | `/session/{id}` | Delete a session permanently |
-| `GET` | `/sessions` | List all sessions with metadata |
-| `POST` | `/chat` | Send a message, get AI response + trace |
-
-### Example: Chat
-
-```bash
-curl -X POST http://localhost:8000/chat \
-  -H "Content-Type: application/json" \
-  -d '{"session_id": "my-session", "message": "What is attention?"}'
-```
-
-Response:
-```json
-{
-  "session_id": "my-session",
-  "ai_response": "Attention is a mechanism that...",
-  "trace": [
-    {"node": "agent", "tools_requested": ["rag_search"]},
-    {"node": "tools", "tool_results": [{"tool": "rag_search", "result_preview": "..."}]},
-    {"node": "agent", "has_response": true}
-  ]
-}
-```
-
----
-
-## ⚙️ Configuration
-
-| Parameter | Location | Default | Description |
-|-----------|----------|---------|-------------|
-| `GROQ_API_KEY` | `.env` | — | Groq API key (required) |
-| `WINDOW_SIZE` | `orchestrator.py` | `6` | Sliding window: recent messages kept |
-| `SUMMARIZE_THRESHOLD` | `orchestrator.py` | `10` | Trigger summarization after N messages |
-| `k` | `rag.py` | `5` | Number of RAG chunks to retrieve |
-| `model_name` | `groq.py` | `llama-3.1-8b-instant` | Groq model to use |
-
----
-
-## 🔄 CI/CD Pipeline
-
-Runs on every push to `main`/`develop` and PRs to `main`:
+GitHub Actions pipeline on push to main/develop:
 
 ```
-🔍 Lint  →  🧪 Test  →  🐳 Build  →  🚀 Push (main only)
+Lint → Test → Build → Push to Docker Hub (main only)
 ```
 
-### Required GitHub Secrets
+Needs these secrets in the repo settings: `DOCKER_USERNAME`, `DOCKER_PASSWORD`
 
-| Secret | Purpose |
-|--------|---------|
-| `DOCKER_USERNAME` | Docker Hub username |
-| `DOCKER_PASSWORD` | Docker Hub access token |
+## Tech stack
 
----
-
-## 📄 License
-
-This project is for educational and personal use.
-
----
-
-## 🙏 Acknowledgments
-
-- [LangGraph](https://github.com/langchain-ai/langgraph) — Graph-based LLM orchestration
-- [Groq](https://groq.com/) — Ultra-fast LLM inference
-- [FAISS](https://github.com/facebookresearch/faiss) — Efficient similarity search
-- [Streamlit](https://streamlit.io/) — Rapid UI for ML apps
-- [FastAPI](https://fastapi.tiangolo.com/) — Modern Python web framework
+- [LangGraph](https://github.com/langchain-ai/langgraph) — graph-based orchestration
+- [Groq](https://groq.com/) — fast LLM inference
+- [FAISS](https://github.com/facebookresearch/faiss) — vector search
+- [FastAPI](https://fastapi.tiangolo.com/) — backend
+- [Streamlit](https://streamlit.io/) — frontend

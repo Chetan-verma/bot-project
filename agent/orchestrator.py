@@ -1,14 +1,9 @@
 """
-Orchestrator — LangGraph chatbot class that routes to RAG and Calculator tools.
+LangGraph chatbot orchestrator.
 
-Usage:
-    from agent.orchestrator import ChatOrchestrator
-
-    bot = ChatOrchestrator()
-    bot.run()   # interactive REPL
-
-    # or programmatic
-    response = bot.chat("What is attention?", thread_id="1")
+Wires up the LLM, tools (calculator + RAG), and a hybrid memory
+strategy (sliding window + running summary). Exposes a simple
+.chat() / .chat_with_trace() API.
 """
 
 import sys
@@ -17,7 +12,6 @@ import logging
 from pathlib import Path
 from typing import Literal, Callable, Any
 
-# Ensure project root is on the path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from langchain_core.tools import tool
@@ -32,384 +26,263 @@ from tools.rag import RAGRetriever
 from database.sql_lit import get_checkpointer
 from Instructions.prompt import SYSTEM_PROMPT
 
-
-# ─────────────────────────────────────────────────────────
-#  Tool definitions (module-level so ToolNode can pick them up)
-# ─────────────────────────────────────────────────────────
-_calculator = Calculator()
-_rag = RAGRetriever()
-
-_tool_logger = logging.getLogger("orchestrator.tools")
+log = logging.getLogger("orchestrator")
 
 
-def _retry(fn: Callable, *, max_retries: int = 3, base_delay: float = 1.0,
-           label: str = "call", logger: logging.Logger | None = None) -> Any:
-    """
-    Retry a callable with exponential backoff.
+# -- retry helper --
 
-    Parameters
-    ----------
-    fn          : zero-arg callable to execute
-    max_retries : how many times to retry on failure
-    base_delay  : initial delay in seconds (doubles each retry)
-    label       : name shown in log messages
-    logger      : logger instance (optional)
-    """
+def _retry(fn: Callable, *, retries=3, delay=1.0, label="call", logger=None) -> Any:
+    """Simple exponential backoff: delay doubles each attempt."""
     last_err = None
-    for attempt in range(1, max_retries + 1):
+    for attempt in range(1, retries + 1):
         try:
             return fn()
         except Exception as e:
             last_err = e
-            if attempt < max_retries:
-                delay = base_delay * (2 ** (attempt - 1))  # 1s, 2s, 4s
+            if attempt < retries:
+                wait = delay * (2 ** (attempt - 1))
                 if logger:
-                    logger.warning(
-                        "⚠️ RETRY %d/%d for %s (%.1fs delay): %s",
-                        attempt, max_retries, label, delay, str(e)[:100]
-                    )
-                time.sleep(delay)
-            else:
-                if logger:
-                    logger.error("❌ FAILED after %d retries for %s: %s",
-                                 max_retries, label, str(e)[:150])
+                    logger.warning("retry %d/%d for %s (%.1fs): %s",
+                                   attempt, retries, label, wait, str(e)[:100])
+                time.sleep(wait)
+            elif logger:
+                logger.error("gave up after %d retries for %s: %s",
+                             retries, label, str(e)[:150])
     raise last_err
+
+
+# -- tool definitions --
+
+_calc = Calculator()
+_rag = RAGRetriever()
+_tlog = logging.getLogger("orchestrator.tools")
 
 
 @tool
 def calculator(expression: str) -> str:
-    """Evaluate a mathematical expression. Input: a math expression like '(25 * 4) + sqrt(144)'."""
-    return _retry(
-        lambda: _calculator.calculate(expression),
-        max_retries=2, label="calculator", logger=_tool_logger,
-    )
+    """Evaluate a math expression like '(25 * 4) + sqrt(144)'."""
+    return _retry(lambda: _calc.calculate(expression),
+                  retries=2, label="calculator", logger=_tlog)
 
 
 @tool
 def rag_search(query: str) -> str:
-    """Search the knowledge base for relevant information.
-
-    Input: a natural language question or topic.
-    Returns: raw text excerpts from the knowledge base.
-
-    IMPORTANT: The returned text is raw source material. You MUST read it,
-    extract the relevant parts, and answer the user's question in your own
-    words. Never copy-paste the raw output to the user.
-    """
-    return _retry(
-        lambda: _rag.retrieve(query),
-        max_retries=2, label="rag_search", logger=_tool_logger,
-    )
+    """Search the knowledge base for relevant info. You MUST synthesize
+    the returned text and answer in your own words."""
+    return _retry(lambda: _rag.retrieve(query),
+                  retries=2, label="rag_search", logger=_tlog)
 
 
-# ─────────────────────────────────────────────────────────
-#  Orchestrator class
-# ─────────────────────────────────────────────────────────
+# -- main orchestrator class --
+
 class ChatOrchestrator:
     """
-    LangGraph-based chatbot orchestrator.
-
-    Hybrid memory strategy
-    ──────────────────────
-    • **Sliding window**  – the last WINDOW_SIZE messages are always kept
-      in full so the LLM has recent context.
-    • **Running summary**  – when total messages exceed SUMMARIZE_THRESHOLD,
-      the oldest messages (those outside the window) are summarized and
-      removed.  The summary is injected into the system prompt.
-    • If the history is still short, no summarisation happens at all
-      (no wasted LLM call).
-
-    Graph:
-      START → agent → tools        (if tool calls)
-              agent → summarize → END  (if window overflows)
-              agent → END              (if window is OK)
+    Hybrid memory chatbot:
+    - Keeps last WINDOW_SIZE messages in full (sliding window)
+    - Summarizes older messages when count > SUMMARIZE_THRESHOLD
+    - Graph: START -> agent -> tools (loop) / summarize -> END
     """
 
     TOOLS = [calculator, rag_search]
-
-    # Sliding window: how many recent messages to keep in full
     WINDOW_SIZE = 6
-    # Only trigger summarisation when total messages exceed this
     SUMMARIZE_THRESHOLD = 10
 
-    def __init__(self) -> None:
-        self._logger = logging.getLogger("orchestrator")
+    def __init__(self):
+        self._logger = log
         self._logger.setLevel(logging.INFO)
-        # Add a console handler if none exists
         if not self._logger.handlers:
-            handler = logging.StreamHandler()
-            handler.setFormatter(logging.Formatter(
-                "%(asctime)s │ %(message)s", datefmt="%H:%M:%S"
-            ))
-            self._logger.addHandler(handler)
-
-        groq = GroqLLM()
-        self._llm = groq.model
-        self._llm_with_tools = groq.bind_tools(self.TOOLS)
-        self._checkpointer = get_checkpointer()
-        self._app = self._build_graph()
-
-    # ── Graph construction ───────────────────────────────
-    def _build_graph(self):
-        graph = StateGraph(ChatState)
-
-        graph.add_node("agent", self._agent_node)
-        graph.add_node("tools", ToolNode(self.TOOLS))
-        graph.add_node("summarize", self._summarize_node)
-
-        graph.add_edge(START, "agent")
-        graph.add_conditional_edges("agent", self._should_continue)
-        graph.add_edge("tools", "agent")
-        graph.add_edge("summarize", END)
-
-        return graph.compile(checkpointer=self._checkpointer)
-
-    # ── Nodes ────────────────────────────────────────────
-    def _agent_node(self, state: ChatState):
-        """Invoke the LLM with system prompt + tools."""
-        self._logger.info("🧠 NODE: agent  │  messages=%d", len(state["messages"]))
-        summary = state.get("summary", "")
-
-        system_msg = SystemMessage(content=SYSTEM_PROMPT.format(
-            chat_summary=summary if summary else "No previous history.",
-        ))
-
-        msgs = [system_msg] + state["messages"]
-
-        t0 = time.time()
-        response = _retry(
-            lambda: self._llm_with_tools.invoke(msgs),
-            max_retries=3, base_delay=1.0,
-            label="LLM (agent)", logger=self._logger,
-        )
-        elapsed = time.time() - t0
-
-        # Log tool calls if any
-        if hasattr(response, "tool_calls") and response.tool_calls:
-            tool_names = [tc["name"] for tc in response.tool_calls]
-            self._logger.info("🔧 TOOLS REQUESTED: %s  (%.2fs)", ", ".join(tool_names), elapsed)
-        else:
-            self._logger.info("💬 RESPONSE READY  (%.2fs)", elapsed)
-
-        return {"messages": [response]}
-
-    def _summarize_node(self, state: ChatState):
-        """Summarise old messages outside the sliding window, then trim them."""
-        messages = state["messages"]
-        self._logger.info("📝 NODE: summarize  │  evicting %d msgs, keeping %d",
-                          len(messages) - self.WINDOW_SIZE, self.WINDOW_SIZE)
-        summary = state.get("summary", "")
-
-        # ── 1. Split: messages to evict vs. messages to keep ──
-        keep_start = len(messages) - self.WINDOW_SIZE
-        to_evict = messages[:keep_start]
-
-        # ── 2. Build the summarisation prompt (only evicted msgs) ──
-        if summary:
-            prompt = (
-                f"Existing conversation summary:\n{summary}\n\n"
-                "The messages above are being removed from the active window. "
-                "Update the summary to incorporate them. "
-                "Return ONLY the updated summary in 2-4 concise sentences."
-            )
-        else:
-            prompt = (
-                "The messages above are being removed from the active window. "
-                "Create a concise summary capturing the key points. "
-                "Return ONLY the summary in 2-4 sentences."
-            )
-
-        t0 = time.time()
-        summarize_msgs = to_evict + [HumanMessage(content=prompt)]
-        response = _retry(
-            lambda: self._llm.invoke(summarize_msgs),
-            max_retries=3, base_delay=1.0,
-            label="LLM (summarize)", logger=self._logger,
-        )
-        new_summary = response.content
-        elapsed = time.time() - t0
-        self._logger.info("📝 SUMMARY UPDATED  (%.2fs)", elapsed)
-
-        # ── 3. Remove the evicted messages from state ─────────
-        delete_msgs = [RemoveMessage(id=m.id) for m in to_evict]
-
-        return {"summary": new_summary, "messages": delete_msgs}
-
-    # ── Routing ──────────────────────────────────────────
-    def _should_continue(
-        self, state: ChatState
-    ) -> Literal["tools", "summarize", "__end__"]:
-        """
-        Three-way routing after the agent node:
-          • tool_calls present  → go to 'tools'
-          • too many messages   → go to 'summarize' (trim + summarise)
-          • otherwise           → go straight to END (no extra LLM call)
-        """
-        last_message = state["messages"][-1]
-        if hasattr(last_message, "tool_calls") and last_message.tool_calls:
-            self._logger.info("🔀 ROUTE: agent → tools")
-            return "tools"
-        if len(state["messages"]) > self.SUMMARIZE_THRESHOLD:
-            self._logger.info("🔀 ROUTE: agent → summarize  (messages=%d > threshold=%d)",
-                              len(state["messages"]), self.SUMMARIZE_THRESHOLD)
-            return "summarize"
-        self._logger.info("🔀 ROUTE: agent → END")
-        return "__end__"
-
-    # ── Public API ───────────────────────────────────────
-    def chat(self, message: str, thread_id: str = "default") -> str:
-        """
-        Send a message and return the AI response.
-
-        Parameters
-        ----------
-        message   : user's input text
-        thread_id : conversation thread (for multi-turn memory)
-        """
-        result = self.chat_with_trace(message, thread_id)
-        return result["response"]
-
-    def chat_with_trace(self, message: str, thread_id: str = "default") -> dict:
-        """
-        Send a message and return the AI response + execution trace.
-
-        Returns
-        -------
-        dict with keys:
-          response : str          — the AI's text reply
-          trace    : list[dict]   — execution trace (node, detail, time)
-        """
-        config = {"configurable": {"thread_id": thread_id}}
-        inputs = {"messages": [("user", message)]}
-        trace: list[dict] = []
-        response = ""
-
-        self._logger.info("━" * 50)
-        self._logger.info("▶ START  │  thread=%s  │  msg=%s", thread_id, message[:60])
-        total_t0 = time.time()
+            h = logging.StreamHandler()
+            h.setFormatter(logging.Formatter("%(asctime)s | %(message)s", datefmt="%H:%M:%S"))
+            self._logger.addHandler(h)
 
         try:
-            for update in self._app.stream(inputs, config=config, stream_mode="updates"):
-                for node_name, node_output in update.items():
-                    step = {"node": node_name, "time": time.time()}
+            groq = GroqLLM()
+            self._llm = groq.model
+            self._llm_with_tools = groq.bind_tools(self.TOOLS)
+            self._checkpointer = get_checkpointer()
+            self._app = self._build_graph()
+            self._logger.info("orchestrator ready")
+        except Exception as e:
+            self._logger.error("init failed: %s", e)
+            raise
 
-                    if node_name == "agent":
-                        msgs = node_output.get("messages", [])
-                        if msgs:
-                            last_msg = msgs[-1]
-                            if hasattr(last_msg, "tool_calls") and last_msg.tool_calls:
-                                tools_used = [tc["name"] for tc in last_msg.tool_calls]
-                                step["tools_requested"] = tools_used
+    def _build_graph(self):
+        g = StateGraph(ChatState)
+        g.add_node("agent", self._agent_node)
+        g.add_node("tools", ToolNode(self.TOOLS))
+        g.add_node("summarize", self._summarize_node)
+        g.add_edge(START, "agent")
+        g.add_conditional_edges("agent", self._should_continue)
+        g.add_edge("tools", "agent")
+        g.add_edge("summarize", END)
+        return g.compile(checkpointer=self._checkpointer)
+
+    # -- graph nodes --
+
+    def _agent_node(self, state: ChatState):
+        self._logger.info("node:agent | msgs=%d", len(state["messages"]))
+        summary = state.get("summary", "") or "No previous history."
+        sys_msg = SystemMessage(content=SYSTEM_PROMPT.format(chat_summary=summary))
+
+        t0 = time.time()
+        resp = _retry(lambda: self._llm_with_tools.invoke([sys_msg] + state["messages"]),
+                      retries=3, delay=1.0, label="LLM", logger=self._logger)
+        dt = time.time() - t0
+
+        if hasattr(resp, "tool_calls") and resp.tool_calls:
+            names = [tc["name"] for tc in resp.tool_calls]
+            self._logger.info("tools requested: %s (%.2fs)", ", ".join(names), dt)
+        else:
+            self._logger.info("response ready (%.2fs)", dt)
+
+        return {"messages": [resp]}
+
+    def _summarize_node(self, state: ChatState):
+        msgs = state["messages"]
+        split = len(msgs) - self.WINDOW_SIZE
+        to_evict = msgs[:split]
+
+        self._logger.info("node:summarize | evicting %d, keeping %d",
+                          len(to_evict), self.WINDOW_SIZE)
+
+        old_summary = state.get("summary", "")
+        if old_summary:
+            prompt = (f"Current summary:\n{old_summary}\n\n"
+                      "Update it with the messages above. 2-4 sentences only.")
+        else:
+            prompt = "Summarize the messages above in 2-4 concise sentences."
+
+        t0 = time.time()
+        try:
+            resp = _retry(lambda: self._llm.invoke(to_evict + [HumanMessage(content=prompt)]),
+                          retries=3, delay=1.0, label="summarize", logger=self._logger)
+            new_summary = resp.content
+        except Exception as e:
+            self._logger.error("summarize failed, keeping old summary: %s", e)
+            new_summary = old_summary
+
+        self._logger.info("summary updated (%.2fs)", time.time() - t0)
+        delete = [RemoveMessage(id=m.id) for m in to_evict]
+        return {"summary": new_summary, "messages": delete}
+
+    # -- routing --
+
+    def _should_continue(self, state: ChatState) -> Literal["tools", "summarize", "__end__"]:
+        last = state["messages"][-1]
+        if hasattr(last, "tool_calls") and last.tool_calls:
+            self._logger.info("route: agent -> tools")
+            return "tools"
+        if len(state["messages"]) > self.SUMMARIZE_THRESHOLD:
+            self._logger.info("route: agent -> summarize (%d msgs)", len(state["messages"]))
+            return "summarize"
+        self._logger.info("route: agent -> end")
+        return "__end__"
+
+    # -- public api --
+
+    def chat(self, message, thread_id="default"):
+        """Send a message, get back just the text response."""
+        return self.chat_with_trace(message, thread_id)["response"]
+
+    def chat_with_trace(self, message, thread_id="default"):
+        """Send a message, get back {response, trace}."""
+        config = {"configurable": {"thread_id": thread_id}}
+        trace = []
+        response = ""
+
+        self._logger.info("=" * 40)
+        self._logger.info("start | thread=%s | %s", thread_id, message[:60])
+        t0 = time.time()
+
+        try:
+            for update in self._app.stream({"messages": [("user", message)]},
+                                           config=config, stream_mode="updates"):
+                for node, output in update.items():
+                    step = {"node": node, "time": time.time()}
+
+                    if node == "agent":
+                        agent_msgs = output.get("messages", [])
+                        if agent_msgs:
+                            last = agent_msgs[-1]
+                            if hasattr(last, "tool_calls") and last.tool_calls:
+                                step["tools_requested"] = [tc["name"] for tc in last.tool_calls]
                             else:
-                                response = last_msg.content or ""
+                                response = last.content or ""
                                 step["has_response"] = True
 
-                    elif node_name == "tools":
-                        msgs = node_output.get("messages", [])
-                        tool_results = []
-                        for m in msgs:
+                    elif node == "tools":
+                        results = []
+                        for m in output.get("messages", []):
                             name = getattr(m, "name", "unknown")
-                            content = (m.content or "")[:100]
-                            tool_results.append({"tool": name, "result_preview": content})
-                            self._logger.info("🔧 TOOL RESULT: %s → %s…", name, content[:60])
-                        step["tool_results"] = tool_results
+                            preview = (m.content or "")[:100]
+                            results.append({"tool": name, "result_preview": preview})
+                            self._logger.info("tool result: %s -> %s...", name, preview[:60])
+                        step["tool_results"] = results
 
-                    elif node_name == "summarize":
+                    elif node == "summarize":
                         step["action"] = "trimmed_old_messages"
-                        new_summary = node_output.get("summary", "")
-                        step["summary_preview"] = new_summary[:100]
+                        step["summary_preview"] = output.get("summary", "")[:100]
 
                     trace.append(step)
 
-            total_elapsed = time.time() - total_t0
-            self._logger.info("✅ DONE  │  %.2fs total  │  %d steps", total_elapsed, len(trace))
-            self._logger.info("━" * 50)
+            self._logger.info("done | %.2fs | %d steps", time.time() - t0, len(trace))
 
-            # Detect Groq license / auth errors returned as content
+            # catch groq license weirdness
             if response and "Licensed for" in response:
-                response = (
-                    "⚠️ API Error: Your Groq API key appears to be invalid or expired. "
-                    "Please generate a new key at https://console.groq.com/keys "
-                    "and update your .env file."
-                )
+                response = ("API error — your Groq key seems invalid. "
+                            "Get a new one at https://console.groq.com/keys")
 
         except Exception as e:
-            error_msg = str(e)
-            self._logger.error("❌ ERROR: %s", error_msg)
-            if "auth" in error_msg.lower() or "api key" in error_msg.lower() or "401" in error_msg:
-                response = (
-                    "⚠️ Authentication Error: Your Groq API key is invalid. "
-                    "Please generate a new key at https://console.groq.com/keys "
-                    "and update your .env file."
-                )
+            err = str(e)
+            self._logger.error("error: %s", err)
+            if "auth" in err.lower() or "api key" in err.lower():
+                response = ("Auth error — invalid Groq key. "
+                            "Get a new one at https://console.groq.com/keys")
             else:
-                response = f"⚠️ Error: {error_msg}"
-            trace.append({"node": "error", "detail": error_msg})
+                response = f"Error: {err}"
+            trace.append({"node": "error", "detail": err})
 
         return {"response": response, "trace": trace}
 
-    def stream(self, message: str, thread_id: str = "default"):
-        """Stream the response — yields each chunk for real-time output."""
-        config = {"configurable": {"thread_id": thread_id}}
-        inputs = {"messages": [("user", message)]}
-
-        for chunk in self._app.stream(inputs, config=config, stream_mode="values"):
-            yield chunk
-
-    def get_history(self, session_id: str) -> list:
-        """Retrieve past messages for a session from the checkpointer."""
-        config = {"configurable": {"thread_id": session_id}}
-        state = self._app.get_state(config)
-        if state and state.values:
-            return state.values.get("messages", [])
+    def get_history(self, session_id):
+        """Pull messages for a session from the checkpoint."""
+        try:
+            state = self._app.get_state({"configurable": {"thread_id": session_id}})
+            if state and state.values:
+                return state.values.get("messages", [])
+        except Exception as e:
+            self._logger.error("get_history failed for %s: %s", session_id, e)
         return []
 
-    def run(self, session_id: str | None = None) -> None:
-        """Interactive REPL loop with session persistence."""
-
+    def run(self, session_id=None):
+        """Interactive REPL for quick testing."""
         if not session_id:
-            session_id = input("🔑  Enter session ID (or press Enter for 'default'): ").strip()
-            if not session_id:
-                session_id = "default"
+            session_id = input("Session ID (enter for 'default'): ").strip() or "default"
 
-        # Check if this session has history
         history = self.get_history(session_id)
         if history:
-            print(f"\n♻️  Resuming session '{session_id}' ({len(history)} messages found)")
-            print("   Last messages:")
-            for msg in history[-4:]:  # show last 4 messages
-                role = msg.type.upper()
-                content = msg.content[:100] if msg.content else "(tool call)"
-                print(f"   [{role}] {content}")
+            print(f"\nResuming '{session_id}' ({len(history)} messages)")
         else:
-            print(f"\n🆕  Starting new session '{session_id}'")
+            print(f"\nNew session '{session_id}'")
 
-        print("\n🤖  Chatbot Ready!  Type your message below.")
-        print("    Type 'quit' to exit.\n")
+        print("Type 'quit' to exit.\n")
 
         while True:
             try:
-                user_input = input("👤  You: ").strip()
+                msg = input("You: ").strip()
             except (EOFError, KeyboardInterrupt):
-                print("\nGoodbye! 👋")
+                print("\nBye!")
                 break
 
-            if not user_input:
+            if not msg:
                 continue
-            if user_input.lower() in {"quit", "exit", "q"}:
-                print(f"Session '{session_id}' saved. Goodbye! 👋")
+            if msg.lower() in ("quit", "exit", "q"):
+                print(f"Session '{session_id}' saved. Bye!")
                 break
 
-            print()
-            for chunk in self.stream(user_input, thread_id=session_id):
-                chunk["messages"][-1].pretty_print()
-            print()
+            result = self.chat_with_trace(msg, thread_id=session_id)
+            print(f"\nBot: {result['response']}\n")
 
 
-# ─────────────────────────────────────────────────────────
-#  Direct execution
-# ─────────────────────────────────────────────────────────
 if __name__ == "__main__":
-    bot = ChatOrchestrator()
-    bot.run()
-
+    ChatOrchestrator().run()
