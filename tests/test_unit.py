@@ -287,6 +287,67 @@ class TestChatDatabase:
         cp = db.checkpointer
         assert cp is not None
 
+    # --- token usage tests ---
+
+    def test_insert_and_get_token_usage(self):
+        db = self._get_db()
+        db.create_session("tok-sess")
+        db.insert_token_usage("tok-sess", input_tokens=100, output_tokens=50,
+                              total_tokens=150, model="llama-3.1-8b", node="agent")
+        db.insert_token_usage("tok-sess", input_tokens=200, output_tokens=80,
+                              total_tokens=280, model="llama-3.1-8b", node="agent")
+
+        stats = db.get_session_token_stats("tok-sess")
+        assert stats["total_input"] == 300
+        assert stats["total_output"] == 130
+        assert stats["total_tokens"] == 430
+        assert stats["llm_calls"] == 2
+
+    def test_token_stats_empty_session(self):
+        db = self._get_db()
+        stats = db.get_session_token_stats("nonexistent")
+        assert stats["total_tokens"] == 0
+        assert stats["llm_calls"] == 0
+
+    # --- trace tests ---
+
+    def test_insert_and_get_traces(self):
+        db = self._get_db()
+        db.create_session("trace-sess")
+        db.insert_trace("trace-sess", user_message="hello",
+                        ai_response="hi there",
+                        trace_data=[{"node": "agent", "has_response": True}],
+                        duration_ms=350)
+
+        traces = db.get_session_traces("trace-sess")
+        assert len(traces) == 1
+        assert traces[0]["user_message"] == "hello"
+        assert traces[0]["ai_response"] == "hi there"
+        assert traces[0]["duration_ms"] == 350
+        assert isinstance(traces[0]["trace_data"], list)
+        assert traces[0]["trace_data"][0]["node"] == "agent"
+
+    def test_traces_empty_session(self):
+        db = self._get_db()
+        traces = db.get_session_traces("nonexistent")
+        assert traces == []
+
+    # --- delete cascade tests ---
+
+    def test_delete_cleans_token_and_trace(self):
+        db = self._get_db()
+        db.create_session("del-all")
+        db.insert_token_usage("del-all", input_tokens=10, output_tokens=5, total_tokens=15)
+        db.insert_trace("del-all", user_message="q", ai_response="a",
+                        trace_data=[], duration_ms=100)
+
+        db.delete_session("del-all")
+
+        stats = db.get_session_token_stats("del-all")
+        assert stats["llm_calls"] == 0
+        traces = db.get_session_traces("del-all")
+        assert traces == []
+
 
 # ═════════════════════════════════════════════════════════
 #  4. RETRY LOGIC TESTS
@@ -299,7 +360,7 @@ class TestRetryLogic:
 
     def test_success_first_try(self):
         """Should return immediately on success."""
-        result = _retry(lambda: 42, max_retries=3, label="test")
+        result = _retry(lambda: 42, retries=3, label="test")
         assert result == 42
 
     def test_success_after_retries(self):
@@ -312,7 +373,7 @@ class TestRetryLogic:
                 raise ConnectionError("flaky")
             return "ok"
 
-        result = _retry(flaky, max_retries=3, base_delay=0.01, label="flaky")
+        result = _retry(flaky, retries=3, delay=0.01, label="flaky")
         assert result == "ok"
         assert call_count["n"] == 3
 
@@ -322,10 +383,10 @@ class TestRetryLogic:
             raise ValueError("always fails")
 
         with pytest.raises(ValueError, match="always fails"):
-            _retry(always_fail, max_retries=2, base_delay=0.01, label="fail")
+            _retry(always_fail, retries=2, delay=0.01, label="fail")
 
     def test_retry_count(self):
-        """Should call the function exactly max_retries times."""
+        """Should call the function exactly retries times."""
         call_count = {"n": 0}
 
         def fail():
@@ -333,7 +394,7 @@ class TestRetryLogic:
             raise RuntimeError("fail")
 
         with pytest.raises(RuntimeError):
-            _retry(fail, max_retries=3, base_delay=0.01, label="count")
+            _retry(fail, retries=3, delay=0.01, label="count")
         assert call_count["n"] == 3
 
     def test_retry_with_logger(self):
@@ -346,7 +407,7 @@ class TestRetryLogic:
                 raise ConnectionError("network error")
             return "ok"
 
-        result = _retry(fail_once, max_retries=3, base_delay=0.01,
+        result = _retry(fail_once, retries=3, delay=0.01,
                          label="logged", logger=logger)
         assert result == "ok"
         logger.warning.assert_called_once()
@@ -361,7 +422,7 @@ class TestRetryLogic:
                 raise RuntimeError("fail")
             return "ok"
 
-        _retry(fail_then_ok, max_retries=3, base_delay=0.1, label="timing")
+        _retry(fail_then_ok, retries=3, delay=0.1, label="timing")
 
         # Check delays: second gap should be ~2x the first
         gap1 = call_times[1] - call_times[0]
@@ -465,6 +526,10 @@ class TestFastAPIEndpoints:
             mock_bot.chat_with_trace.return_value = {
                 "response": "Hello!",
                 "trace": [{"node": "agent", "has_response": True}],
+                "token_usage": [{"input_tokens": 50, "output_tokens": 20,
+                                 "total_tokens": 70, "model": "llama-3.1-8b",
+                                 "node": "agent", "duration_s": 0.5}],
+                "duration_ms": 500,
             }
 
             from fastapi.testclient import TestClient

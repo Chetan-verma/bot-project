@@ -82,7 +82,7 @@ class RAGRetriever:
         text = re.sub(r"(?m)^\d{1,3}(\.\d{1,3}){3}\s*", "", text)  # IP addrs
         text = re.sub(r"\S+@\S+\.\S+", "", text)                 # emails
         text = re.sub(r"(?m)^https?://\S+\s*", "", text)         # URLs
-        text = re.sub(r"(?mi)^(?:page\s*\d+|p\.\s*\d+|-\s*\d+\s*-)\\s*$", "", text)
+        text = re.sub(r"(?mi)^(?:page\s*\d+|p\.\s*\d+|-\s*\d+\s*-)\s*$", "", text)
         text = re.sub(r"(?mi)^.*licensed to.*$", "", text)        # watermarks
         text = re.sub(r"(?mi)^.*Manning\s*(Publications|MEAP).*$", "", text)
         text = re.sub(r"(?mi)^.*MEAP\s*V\d+.*$", "", text)

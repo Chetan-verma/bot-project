@@ -4,6 +4,7 @@ FastAPI backend for the chatbot.
 Endpoints:
   POST   /session/create       - new session
   GET    /session/{id}         - session history
+  GET    /session/{id}/stats   - token usage & traces
   DELETE /session/{id}         - delete session
   GET    /sessions             - list all sessions
   POST   /chat                 - send message
@@ -38,6 +39,8 @@ class ChatResponse(BaseModel):
     session_id: str
     ai_response: str
     trace: list[dict] = []
+    token_usage: list[dict] = []
+    duration_ms: int = 0
 
 class SessionResponse(BaseModel):
     session_id: str
@@ -62,6 +65,26 @@ class SessionInfo(BaseModel):
 
 class ListSessionsResponse(BaseModel):
     sessions: list[SessionInfo]
+
+class TokenStats(BaseModel):
+    total_input: int = 0
+    total_output: int = 0
+    total_tokens: int = 0
+    llm_calls: int = 0
+
+class TraceEntry(BaseModel):
+    id: int
+    session_id: str
+    timestamp: str
+    user_message: str
+    ai_response: str
+    trace_data: list[dict] = []
+    duration_ms: int = 0
+
+class SessionStatsResponse(BaseModel):
+    session_id: str
+    token_stats: TokenStats
+    recent_traces: list[TraceEntry] = []
 
 
 # -- app setup --
@@ -212,13 +235,64 @@ async def chat(request: ChatRequest):
                 updates["title"] = request.message[:50] + ("…" if len(request.message) > 50 else "")
             db.update_session(request.session_id, **updates)
 
+        # persist token usage
+        for tu in result.get("token_usage", []):
+            db.insert_token_usage(
+                session_id=request.session_id,
+                input_tokens=tu.get("input_tokens", 0),
+                output_tokens=tu.get("output_tokens", 0),
+                total_tokens=tu.get("total_tokens", 0),
+                model=tu.get("model", ""),
+                node=tu.get("node", "agent"),
+            )
+
+        # persist execution trace
+        db.insert_trace(
+            session_id=request.session_id,
+            user_message=request.message,
+            ai_response=result["response"],
+            trace_data=result["trace"],
+            duration_ms=result.get("duration_ms", 0),
+        )
+
         return ChatResponse(
             session_id=request.session_id,
             ai_response=result["response"],
             trace=result["trace"],
+            token_usage=result.get("token_usage", []),
+            duration_ms=result.get("duration_ms", 0),
         )
     except Exception as e:
         log.error("chat error for '%s': %s", request.session_id, e)
+        raise HTTPException(500, detail=str(e))
+
+
+@app.get("/session/{session_id}/stats", response_model=SessionStatsResponse)
+async def get_session_stats(session_id: str):
+    """Get token usage stats and recent traces for a session."""
+    try:
+        db = get_db_instance()
+        token_stats = db.get_session_token_stats(session_id)
+        traces = db.get_session_traces(session_id, limit=20)
+
+        return SessionStatsResponse(
+            session_id=session_id,
+            token_stats=TokenStats(**token_stats),
+            recent_traces=[
+                TraceEntry(
+                    id=t["id"],
+                    session_id=t["session_id"],
+                    timestamp=t["timestamp"],
+                    user_message=t.get("user_message", ""),
+                    ai_response=t.get("ai_response", "")[:200],
+                    trace_data=t.get("trace_data", []),
+                    duration_ms=t.get("duration_ms", 0),
+                )
+                for t in traces
+            ],
+        )
+    except Exception as e:
+        log.error("get_session_stats '%s': %s", session_id, e)
         raise HTTPException(500, detail=str(e))
 
 

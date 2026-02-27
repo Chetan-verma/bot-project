@@ -78,6 +78,13 @@ st.markdown("""
         background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.06);
         border-radius: 12px; margin-bottom: 0.5rem;
     }
+    .token-stats {
+        display: inline-flex; gap: 0.75rem; align-items: center; flex-wrap: wrap;
+        background: rgba(102,126,234,0.08); border: 1px solid rgba(102,126,234,0.18);
+        border-radius: 8px; padding: 0.35rem 0.8rem; margin-top: 0.25rem;
+        font-size: 0.72rem; color: #a0aec0;
+    }
+    .token-stats span { font-weight: 600; color: #667eea; }
 </style>
 """, unsafe_allow_html=True)
 
@@ -115,10 +122,15 @@ def api_chat(session_id, message):
             r.raise_for_status()
             return r.json()
         data = _retry(call)
-        return {"ai_response": data.get("ai_response", ""), "trace": data.get("trace", [])}
+        return {
+            "ai_response": data.get("ai_response", ""),
+            "trace": data.get("trace", []),
+            "token_usage": data.get("token_usage", []),
+            "duration_ms": data.get("duration_ms", 0),
+        }
     except Exception as e:
         log.error("chat failed: %s", e)
-        return {"ai_response": f"Error: {e}", "trace": []}
+        return {"ai_response": f"Error: {e}", "trace": [], "token_usage": [], "duration_ms": 0}
 
 
 def api_get_history(session_id):
@@ -325,6 +337,24 @@ if st.session_state.session_id:
                             st.markdown(f"**{i+1}. 📝 Summarize** → trimmed old messages")
                         elif n == "error":
                             st.markdown(f"**{i+1}. ❌ Error** → {step.get('detail', '')}")
+
+            # show token usage stats
+            token_usage = result.get("token_usage", [])
+            duration_ms = result.get("duration_ms", 0)
+            if token_usage:
+                total_in = sum(t.get("input_tokens", 0) for t in token_usage)
+                total_out = sum(t.get("output_tokens", 0) for t in token_usage)
+                total_tok = sum(t.get("total_tokens", 0) for t in token_usage)
+                model = token_usage[0].get("model", "") if token_usage else ""
+                st.markdown(
+                    f'<div class="token-stats">'
+                    f'📊 <span>{total_tok}</span> tokens '
+                    f'(⬅ {total_in} in · ➡ {total_out} out) '
+                    f'&nbsp;•&nbsp; ⏱ <span>{duration_ms}ms</span>'
+                    f'{f" &nbsp;•&nbsp; 🤖 {model}" if model else ""}'
+                    f'</div>',
+                    unsafe_allow_html=True,
+                )
 
         st.session_state.messages.append({"role": "ai", "content": response})
 

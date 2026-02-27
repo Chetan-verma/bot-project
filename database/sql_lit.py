@@ -1,11 +1,14 @@
 """
 SQLite database layer.
 
-Manages LangGraph's checkpointer tables plus our own `sessions`
-metadata table for tracking titles, timestamps, message counts.
+Manages LangGraph's checkpointer tables plus our own tables:
+  - sessions: titles, timestamps, message counts
+  - token_usage: per-interaction token tracking
+  - traces: persisted execution traces
 """
 
 import os
+import json
 import logging
 import sqlite3
 from datetime import datetime, timezone
@@ -26,8 +29,32 @@ CREATE TABLE IF NOT EXISTS sessions (
     message_count INTEGER DEFAULT 0,
     summary       TEXT DEFAULT ''
 );
+
+CREATE TABLE IF NOT EXISTS token_usage (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id    TEXT NOT NULL,
+    timestamp     TEXT NOT NULL,
+    input_tokens  INTEGER DEFAULT 0,
+    output_tokens INTEGER DEFAULT 0,
+    total_tokens  INTEGER DEFAULT 0,
+    model         TEXT DEFAULT '',
+    node          TEXT DEFAULT 'agent'
+);
+
+CREATE TABLE IF NOT EXISTS traces (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id    TEXT NOT NULL,
+    timestamp     TEXT NOT NULL,
+    user_message  TEXT DEFAULT '',
+    ai_response   TEXT DEFAULT '',
+    trace_data    TEXT DEFAULT '[]',
+    duration_ms   INTEGER DEFAULT 0
+);
+
 CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions (updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sessions_created ON sessions (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_token_usage_session ON token_usage (session_id);
+CREATE INDEX IF NOT EXISTS idx_traces_session ON traces (session_id);
 CREATE INDEX IF NOT EXISTS idx_checkpoints_thread ON checkpoints (thread_id);
 CREATE INDEX IF NOT EXISTS idx_writes_thread ON writes (thread_id);
 """
@@ -147,11 +174,80 @@ class ChatDatabase:
         except Exception as e:
             log.error("update_session failed for '%s': %s", session_id, e)
 
+    # --- token usage ---
+
+    def insert_token_usage(self, session_id, input_tokens=0, output_tokens=0,
+                           total_tokens=0, model="", node="agent"):
+        try:
+            self._conn.execute(
+                "INSERT INTO token_usage "
+                "(session_id, timestamp, input_tokens, output_tokens, total_tokens, model, node) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (session_id, _now(), input_tokens, output_tokens, total_tokens, model, node),
+            )
+            self._conn.commit()
+        except Exception as e:
+            log.error("insert_token_usage failed for '%s': %s", session_id, e)
+
+    def get_session_token_stats(self, session_id):
+        """Aggregate token stats for a session."""
+        try:
+            row = self._conn.execute(
+                "SELECT "
+                "  COALESCE(SUM(input_tokens), 0) as total_input, "
+                "  COALESCE(SUM(output_tokens), 0) as total_output, "
+                "  COALESCE(SUM(total_tokens), 0) as total_tokens, "
+                "  COUNT(*) as llm_calls "
+                "FROM token_usage WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            return dict(row) if row else {"total_input": 0, "total_output": 0,
+                                           "total_tokens": 0, "llm_calls": 0}
+        except Exception as e:
+            log.error("get_session_token_stats failed: %s", e)
+            return {"total_input": 0, "total_output": 0, "total_tokens": 0, "llm_calls": 0}
+
+    # --- traces ---
+
+    def insert_trace(self, session_id, user_message="", ai_response="",
+                     trace_data=None, duration_ms=0):
+        try:
+            self._conn.execute(
+                "INSERT INTO traces "
+                "(session_id, timestamp, user_message, ai_response, trace_data, duration_ms) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (session_id, _now(), user_message, ai_response,
+                 json.dumps(trace_data or []), duration_ms),
+            )
+            self._conn.commit()
+        except Exception as e:
+            log.error("insert_trace failed for '%s': %s", session_id, e)
+
+    def get_session_traces(self, session_id, limit=50):
+        """Get recent traces for a session."""
+        try:
+            rows = self._conn.execute(
+                "SELECT * FROM traces WHERE session_id = ? "
+                "ORDER BY timestamp DESC LIMIT ?",
+                (session_id, limit),
+            ).fetchall()
+            results = []
+            for r in rows:
+                d = dict(r)
+                d["trace_data"] = json.loads(d.get("trace_data", "[]"))
+                results.append(d)
+            return results
+        except Exception as e:
+            log.error("get_session_traces failed: %s", e)
+            return []
+
     # --- delete ---
 
     def delete_session(self, thread_id):
         try:
             self._conn.execute("DELETE FROM sessions WHERE session_id = ?", (thread_id,))
+            self._conn.execute("DELETE FROM token_usage WHERE session_id = ?", (thread_id,))
+            self._conn.execute("DELETE FROM traces WHERE session_id = ?", (thread_id,))
             self._conn.execute("DELETE FROM checkpoints WHERE thread_id = ?", (thread_id,))
             self._conn.execute("DELETE FROM writes WHERE thread_id = ?", (thread_id,))
             self._conn.commit()

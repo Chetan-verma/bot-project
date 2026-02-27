@@ -129,11 +129,30 @@ class ChatOrchestrator:
                       retries=3, delay=1.0, label="LLM", logger=self._logger)
         dt = time.time() - t0
 
+        # pull token usage from response metadata
+        token_info = {}
+        usage = getattr(resp, "usage_metadata", None)
+        if usage:
+            token_info = {
+                "input_tokens": usage.get("input_tokens", 0),
+                "output_tokens": usage.get("output_tokens", 0),
+                "total_tokens": usage.get("total_tokens", 0),
+            }
+        resp_meta = getattr(resp, "response_metadata", {}) or {}
+        token_info["model"] = resp_meta.get("model_name", "")
+        token_info["node"] = "agent"
+        token_info["duration_s"] = round(dt, 3)
+
+        # stash on the response so we can grab it during streaming
+        resp._token_info = token_info
+
         if hasattr(resp, "tool_calls") and resp.tool_calls:
             names = [tc["name"] for tc in resp.tool_calls]
-            self._logger.info("tools requested: %s (%.2fs)", ", ".join(names), dt)
+            self._logger.info("tools requested: %s (%.2fs, %d tokens)",
+                              ", ".join(names), dt, token_info.get("total_tokens", 0))
         else:
-            self._logger.info("response ready (%.2fs)", dt)
+            self._logger.info("response ready (%.2fs, %d tokens)",
+                              dt, token_info.get("total_tokens", 0))
 
         return {"messages": [resp]}
 
@@ -157,6 +176,18 @@ class ChatOrchestrator:
             resp = _retry(lambda: self._llm.invoke(to_evict + [HumanMessage(content=prompt)]),
                           retries=3, delay=1.0, label="summarize", logger=self._logger)
             new_summary = resp.content
+
+            # capture token usage for the summarize call too
+            usage = getattr(resp, "usage_metadata", None)
+            if usage:
+                resp._token_info = {
+                    "input_tokens": usage.get("input_tokens", 0),
+                    "output_tokens": usage.get("output_tokens", 0),
+                    "total_tokens": usage.get("total_tokens", 0),
+                    "model": (getattr(resp, "response_metadata", {}) or {}).get("model_name", ""),
+                    "node": "summarize",
+                    "duration_s": round(time.time() - t0, 3),
+                }
         except Exception as e:
             self._logger.error("summarize failed, keeping old summary: %s", e)
             new_summary = old_summary
@@ -185,9 +216,10 @@ class ChatOrchestrator:
         return self.chat_with_trace(message, thread_id)["response"]
 
     def chat_with_trace(self, message, thread_id="default"):
-        """Send a message, get back {response, trace}."""
+        """Send a message, get back {response, trace, token_usage}."""
         config = {"configurable": {"thread_id": thread_id}}
         trace = []
+        token_usage_list = []
         response = ""
 
         self._logger.info("=" * 40)
@@ -204,6 +236,12 @@ class ChatOrchestrator:
                         agent_msgs = output.get("messages", [])
                         if agent_msgs:
                             last = agent_msgs[-1]
+                            # grab token info stashed by _agent_node
+                            tinfo = getattr(last, "_token_info", None)
+                            if tinfo:
+                                token_usage_list.append(tinfo)
+                                step["token_usage"] = tinfo
+
                             if hasattr(last, "tool_calls") and last.tool_calls:
                                 step["tools_requested"] = [tc["name"] for tc in last.tool_calls]
                             else:
@@ -225,7 +263,9 @@ class ChatOrchestrator:
 
                     trace.append(step)
 
-            self._logger.info("done | %.2fs | %d steps", time.time() - t0, len(trace))
+            duration_ms = int((time.time() - t0) * 1000)
+            self._logger.info("done | %.2fs | %d steps | %d LLM calls",
+                              time.time() - t0, len(trace), len(token_usage_list))
 
             # catch groq license weirdness
             if response and "Licensed for" in response:
@@ -235,6 +275,7 @@ class ChatOrchestrator:
         except Exception as e:
             err = str(e)
             self._logger.error("error: %s", err)
+            duration_ms = int((time.time() - t0) * 1000)
             if "auth" in err.lower() or "api key" in err.lower():
                 response = ("Auth error — invalid Groq key. "
                             "Get a new one at https://console.groq.com/keys")
@@ -242,7 +283,12 @@ class ChatOrchestrator:
                 response = f"Error: {err}"
             trace.append({"node": "error", "detail": err})
 
-        return {"response": response, "trace": trace}
+        return {
+            "response": response,
+            "trace": trace,
+            "token_usage": token_usage_list,
+            "duration_ms": duration_ms,
+        }
 
     def get_history(self, session_id):
         """Pull messages for a session from the checkpoint."""
