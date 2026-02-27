@@ -1,0 +1,27 @@
+# ─── Core API ────────────────────────────────────────
+fastapi
+uvicorn[standard]
+pydantic
+
+# ─── LangChain / LangGraph ───────────────────────────
+langchain-core
+langchain-community
+langchain-groq
+langchain-huggingface
+langgraph
+langgraph-checkpoint-sqlite
+
+# ─── Vector Store & Embeddings ───────────────────────
+faiss-cpu
+sentence-transformers
+
+# ─── Frontend ────────────────────────────────────────
+streamlit
+requests
+
+# ─── Utilities ───────────────────────────────────────
+python-dotenv
+
+# ─── Testing ─────────────────────────────────────────
+pytest
+httpx

@@ -1,0 +1,47 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Git
+.git/
+.gitignore
+
+# Test & temp files
+.pytest_cache/
+test*.py
+tests/
+*.ipynb
+test_chat_history.db
+test_chat_*.db
+
+# Database (will be created fresh in container)
+chat_history.db
+chat_history.db-shm
+chat_history.db-wal
+
+# Env file (will be injected at runtime)
+.env
+
+# OS files
+Thumbs.db
+.DS_Store
+
+# Gemini / agent config
+.gemini/
+.agents/

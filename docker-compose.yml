@@ -1,0 +1,66 @@
+# ─────────────────────────────────────────────────────
+#  Docker Compose — AI Chatbot
+#
+#  Usage:
+#    docker-compose up --build        (build & start)
+#    docker-compose up -d             (detached mode)
+#    docker-compose down              (stop & remove)
+#    docker-compose logs -f           (tail logs)
+# ─────────────────────────────────────────────────────
+
+version: "3.9"
+
+services:
+  # ── FastAPI Backend ──────────────────────────────────
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: app
+    container_name: chatbot-api
+    command: >
+      uvicorn app:app
+      --host 0.0.0.0
+      --port 8000
+      --workers 1
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    volumes:
+      - chatbot-data:/app/data
+      - ./dataset:/app/dataset:ro
+      - ./FAISS_RAG/vectorstore:/app/FAISS_RAG/vectorstore:ro
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    restart: unless-stopped
+
+  # ── Streamlit Frontend ──────────────────────────────
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: app
+    container_name: chatbot-frontend
+    command: >
+      streamlit run streamlit_app.py
+      --server.port=8501
+      --server.address=0.0.0.0
+      --server.headless=true
+      --browser.gatherUsageStats=false
+    ports:
+      - "8501:8501"
+    environment:
+      - API_BASE=http://api:8000
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  chatbot-data:
+    driver: local

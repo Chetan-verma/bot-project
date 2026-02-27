@@ -1,0 +1,47 @@
+# ─── Python ──────────────────────────────────────────
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+.eggs/
+*.egg
+
+# ─── Virtual Environments ────────────────────────────
+.venv/
+venv/
+env/
+
+# ─── Environment Variables (SECRETS!) ────────────────
+.env
+
+# ─── IDE / Editor ────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# ─── Database (local only, recreated at runtime) ─────
+*.db
+*.db-shm
+*.db-wal
+
+# ─── Testing ─────────────────────────────────────────
+.pytest_cache/
+test-results.xml
+htmlcov/
+.coverage
+
+# ─── OS Files ────────────────────────────────────────
+Thumbs.db
+.DS_Store
+
+# ─── Docker ──────────────────────────────────────────
+docker-compose.override.yml
+
+# ─── Misc ────────────────────────────────────────────
+*.log
+tmp/
+.gemini/
