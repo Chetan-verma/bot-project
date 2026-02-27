@@ -24,7 +24,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from agent.orchestrator import ChatOrchestrator
-from database.sql_lit import get_all_session_ids, delete_session_by_id
+from database.sql_lit import get_all_session_ids, delete_session_by_id, get_db_instance
 
 
 # ─────────────────────────────────────────────────────────
@@ -62,6 +62,8 @@ class SessionInfo(BaseModel):
     title: str
     message_count: int
     summary: str
+    created_at: str = ""
+    updated_at: str = ""
 
 
 class ListSessionsResponse(BaseModel):
@@ -112,35 +114,38 @@ app.add_middleware(
 @app.get("/sessions", response_model=ListSessionsResponse)
 async def list_sessions():
     """Return all sessions with title, message count, and summary."""
-    ids = get_all_session_ids()
+    db = get_db_instance()
+    sessions_data = db.list_sessions()
+
     sessions = []
-    for sid in ids:
-        history = bot.get_history(sid)
-        # Extract first human message as title
-        title = "New Chat"
-        human_count = 0
-        for msg in history:
-            if msg.type == "human" and msg.content:
-                human_count += 1
-                if human_count == 1:
-                    title = msg.content[:50] + ("…" if len(msg.content) > 50 else "")
-
-        # Count only human + ai messages (skip tool messages)
-        msg_count = sum(1 for m in history if m.type in ("human", "ai") and m.content)
-
-        # Get summary
-        config = {"configurable": {"thread_id": sid}}
-        state = bot._app.get_state(config)
-        summary = ""
-        if state and state.values:
-            summary = state.values.get("summary", "") or ""
-
+    for s in sessions_data:
         sessions.append(SessionInfo(
-            session_id=sid,
-            title=title,
-            message_count=msg_count,
-            summary=summary,
+            session_id=s["session_id"],
+            title=s.get("title", "New Chat"),
+            message_count=s.get("message_count", 0),
+            summary=s.get("summary", ""),
+            created_at=s.get("created_at", ""),
+            updated_at=s.get("updated_at", ""),
         ))
+
+    # Fallback: if sessions table is empty, try checkpoints
+    if not sessions:
+        ids = get_all_session_ids()
+        for sid in ids:
+            history = bot.get_history(sid)
+            title = "New Chat"
+            for msg in history:
+                if msg.type == "human" and msg.content:
+                    title = msg.content[:50] + ("…" if len(msg.content) > 50 else "")
+                    break
+            msg_count = sum(1 for m in history if m.type in ("human", "ai") and m.content)
+            sessions.append(SessionInfo(
+                session_id=sid,
+                title=title,
+                message_count=msg_count,
+                summary="",
+            ))
+
     return ListSessionsResponse(sessions=sessions)
 
 
@@ -149,6 +154,9 @@ async def list_sessions():
 async def create_session():
     """Create a new chat session and return its ID."""
     session_id = str(uuid.uuid4())
+    # Register in the sessions metadata table
+    db = get_db_instance()
+    db.create_session(session_id)
     return SessionResponse(
         session_id=session_id,
         message=f"Session '{session_id}' created.",
@@ -214,6 +222,19 @@ async def chat(request: ChatRequest):
         message=request.message,
         thread_id=request.session_id,
     )
+
+    # Update session metadata
+    db = get_db_instance()
+    session = db.get_session(request.session_id)
+    if not session:
+        # Auto-create if session wasn't formally created
+        db.create_session(request.session_id, title=request.message[:50])
+    else:
+        # Update title if first message, and always update message count
+        updates = {"message_count": (session.get("message_count", 0) or 0) + 2}  # +2 for human + ai
+        if session.get("title") in ("New Chat", ""):
+            updates["title"] = request.message[:50] + ("…" if len(request.message) > 50 else "")
+        db.update_session(request.session_id, **updates)
 
     return ChatResponse(
         session_id=request.session_id,
